@@ -1,3 +1,17 @@
+# タスク完了通知による帰還（追加仕様）
+
+デフォルトでは指定位置への開ループ移動終了後、WAIT 状態で速度ゼロを配信し続けます。外部タスクノードは `/mission/state` (std_msgs/msg/String の JSON) の state が WAIT になってからタスクを実行し、成功時に `/mission/task_done` (std_srvs/srv/Trigger) を呼び出してください。
+
+```bash
+ros2 service call /mission/task_done std_srvs/srv/Trigger '{}'
+```
+
+WAIT の場合のみ success=true, message="Return request accepted" を返し、帰還を開始します。WAIT 以外では success=false と現在の状態を返します。応答は帰還開始の受理であり、帰還完了は /mission/state の DONE で確認してください。旧 Topic は購読しません。WAIT 中の新規ゴールも拒否します。通知がなければ無期限に停止待機します。WAIT は実測到着を保証せず、予定移動時間の終了を意味します。通知にはタスクIDがないため、外部側で古い通知や重複呼び出しを防いでください。停止指示 `/mission/command` に `stop` を送ると ABORT になります。独立した非常停止は別途必要です。
+
+旧来の時間待ち自動帰還を使う場合は `auto_return:=true wait_seconds:=2.0` を launch に指定します（実機・シミュレーション共通）。以下の旧説明の WAIT 時間はこのモードに対応します。
+
+---
+
 # omni_return_sim v0.3.0 (ROS 2 Humble)
 
 カメラのみをセンサーとして使用する全方位移動ロボットの帰還実験。既存 pillar_camera_sim の2柱の画像幾何（距離・横ずれ）を参考にした独立パッケージです。既存リポジトリの変更は不要です。
@@ -5,7 +19,7 @@
 ## 起動
 Ubuntu 22.04 / ROS 2 Humble を想定。
 ```bash
-sudo apt install -y python3-colcon-common-extensions python3-opencv python3-numpy python3-pytest ros-humble-rviz2
+sudo apt install -y python3-colcon-common-extensions python3-opencv python3-numpy python3-pytest ros-humble-rviz2 ros-humble-std-srvs
 source /opt/ros/humble/setup.bash
 cd ~/ros2_ws
 # src/ に omni_return_sim フォルダを配置してから
@@ -19,7 +33,7 @@ ros2 launch omni_return_sim demo.launch.py
 1. 起動直後は INITIALIZING。停止した状態で連続5件の有効な画像推定値を集め、中央値からの最大偏差が2cm以内なら中央値を固定基準として保存する。無効画像や長い受信間隔ではサンプルを取り直す。基準が取れるまで動かない。
 2. READY 後、RViz2 の 2D Pose Estimate または 2D Goal Pose で移動先を指定する。Fixed Frame は home。矢印の向きは無視する。初期化中の指示も最新1件を保存する。
 3. OUTBOUND: 起動時基準からのカメラ推定変位を考慮し、移動先への一定速度と継続時間を計算する。実際の移動量は測らない。
-4. WAIT: 2秒停止。RETURN: 同じ時間だけ逆方向の速度を指令。
+4. WAIT: 完了サービスの呼び出しまで停止（auto_return=true の場合は既定2秒）。RETURN: 同じ時間だけ逆方向の速度を指令。
 5. SETTLE: 0.15秒停止。CORRECT: 新しい画像推定値と固定基準の差を比例制御で補正。許容誤差8mm以内の新規推定値3件で DONE。
 6. 次の指示でも同じ起動時基準を使う。ABORT 後は意図した初期位置に戻して launch を再起動する。基準は再起動まで更新しない。
 
@@ -38,7 +52,7 @@ ros2 topic pub --once /mission/command std_msgs/msg/String '{data: stop}'
 
 ## 設定例
 ```bash
-ros2 launch omni_return_sim demo.launch.py reference_frames:=5 wait_seconds:=0.5 camera_tolerance:=0.008 camera_gain:=2.8 camera_speed:=0.35 travel_speed:=0.5
+ros2 launch omni_return_sim demo.launch.py reference_frames:=5 auto_return:=true wait_seconds:=0.5 camera_tolerance:=0.008 camera_gain:=2.8 camera_speed:=0.35 travel_speed:=0.5
 ```
 カメラは既定20Hz、移動速度0.5m/s、最大目標距離2m。速度上限は plant に合わせ0.5m/s以下。実機では安全な低速度から調整する。
 

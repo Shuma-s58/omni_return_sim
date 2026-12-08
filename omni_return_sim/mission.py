@@ -7,13 +7,14 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from .math_core import correction, limit
 
 
 class Mission(Node):
     def __init__(self):
         super().__init__('return_mission')
-        for k, v in dict(estimate_topic='/camera/estimate', wait_seconds=2.,
+        for k, v in dict(estimate_topic='/camera/estimate', wait_seconds=2., auto_return=False,
                          camera_tolerance=.008, travel_speed=.5, camera_gain=2.8,
                          camera_speed=.35, settle_seconds=.15, confirm_frames=3,
                          camera_max_age=.5, goal_wait_seconds=5., max_goal_distance=2.,
@@ -32,6 +33,7 @@ class Mission(Node):
         self.create_subscription(PoseStamped,'/goal_pose',self.goal,10)
         self.create_subscription(PoseWithCovarianceStamped,'/initialpose',self.goal,10)
         self.create_subscription(String,'/mission/command',self.command,10)
+        self.task_done_srv=self.create_service(Trigger,'/mission/task_done',self.task_done)
         self.pending=None; self.ref=None; self.samples=[]; self.cam=None
         self.ct=-math.inf; self.seq=0; self.used_seq=-1; self.good=0
         self.velocity=(0.,0.); self.duration=0.; self.leg_started=None
@@ -78,6 +80,17 @@ class Mission(Node):
     def command(self,m):
         if m.data.strip().lower()=='stop':
             self.pending=None; self.enter('ABORT','Stopped by user'); self.pub.publish(Twist())
+    def task_done(self, request, response):
+        if self.state != 'WAIT':
+            response.success=False
+            response.message=f'Return rejected: current state is {self.state}'
+            self.get_logger().warning(response.message)
+            return response
+        self.enter('RETURN','Task completed: return requested via service')
+        self.leg_started=None
+        response.success=True
+        response.message='Return request accepted'
+        return response
     def tick(self):
         v=(0.,0.); now=self.now(); elapsed=now-self.started
         if self.state=='WAIT_SENSOR':
@@ -98,11 +111,14 @@ class Mission(Node):
         elif self.state in ('OUTBOUND','RETURN'):
             if self.leg_started is None: self.leg_started=now
             if now-self.leg_started>=self.duration:
-                self.enter('WAIT' if self.state=='OUTBOUND' else 'SETTLE'); self.leg_started=None
+                if self.state=='OUTBOUND':
+                    self.enter('WAIT','Waiting for /mission/task_done service' if not self.p('auto_return') else 'Automatic return delay')
+                else: self.enter('SETTLE')
+                self.leg_started=None
             else:
                 sign=1. if self.state=='OUTBOUND' else -1.
                 v=tuple(sign*a for a in self.velocity)
-        elif self.state=='WAIT' and elapsed>=self.p('wait_seconds'):
+        elif self.state=='WAIT' and self.p('auto_return') and elapsed>=self.p('wait_seconds'):
             self.enter('RETURN','Reverse recorded velocity and duration'); self.leg_started=None
         elif self.state=='SETTLE' and elapsed>=self.p('settle_seconds'):
             self.enter('CORRECT'); self.used_seq=self.seq; self.settle_seq=self.seq

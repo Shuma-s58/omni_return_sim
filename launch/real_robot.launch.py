@@ -21,6 +21,7 @@ def generate_launch_description():
         'reference_spread': ('0.03', float),
         'confirm_frames': ('3', int),
         'wait_seconds': ('2.0', float),
+        'auto_return': ('false', bool),
         'settle_seconds': ('0.3', float),
         'goal_wait_seconds': ('5.0', float),
         'max_goal_distance': ('0.5', float),
@@ -70,4 +71,3 @@ def generate_launch_description():
             remappings=[('/camera/image_raw', LaunchConfiguration('image_topic'))],
         ),
     ])
-
