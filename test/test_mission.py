@@ -155,11 +155,30 @@ def test_waits_for_each_image_and_fixed_correction(harness):
         assert (mission.pub.last.linear.x, mission.pub.last.linear.y) == velocity
     for _ in range(100):
         tick()
+        if mission.state == 'SETTLE':
+            break
+    assert mission.correction_passes_completed == 1
+    assert mission.state == 'SETTLE'
+    stopped(mission)
+    wait_request(mission, tick)
+    second_request = request()['request_id']
+    assert mission.state == 'WAIT_CORRECTION_IMAGE'
+    stopped(mission)
+    reply(z=2.96, y=.03)
+    tick()
+    assert mission.state == 'CORRECT_MOVE'
+    tick()
+    second_velocity = (mission.pub.last.linear.x, mission.pub.last.linear.y)
+    assert second_velocity[0] < 0 and second_velocity[1] < 0
+    for _ in range(100):
+        tick()
         if mission.state == 'VERIFY_SETTLE':
             break
     assert mission.state == 'VERIFY_SETTLE'
+    assert mission.correction_passes_completed == 2
     stopped(mission)
     wait_request(mission, tick)
+    assert request()['request_id'] != second_request
     reply(z=3., y=0.)
     tick()
     assert mission.state == 'DONE'
@@ -226,6 +245,23 @@ def test_correction_limits_and_final_failure(harness):
     reply(z=2.5)
     tick()
     assert mission.state == 'ABORT'
+    stopped(mission)
+
+
+def test_second_check_when_first_is_within_tolerance(harness):
+    mission, tick, request, reply, clock, String = ready(harness)
+    mission.enter('WAIT_CORRECTION_IMAGE')
+    wait_request(mission, tick)
+    reply(z=3., y=0.)
+    tick()
+    assert mission.state == 'SETTLE'
+    assert mission.correction_passes_completed == 1
+    stopped(mission)
+    wait_request(mission, tick)
+    reply(z=3., y=0.)
+    tick()
+    assert mission.state == 'VERIFY_SETTLE'
+    assert mission.correction_passes_completed == 2
     stopped(mission)
 
 

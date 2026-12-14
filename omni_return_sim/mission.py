@@ -59,6 +59,7 @@ class Mission(Node):
         self.velocity = (0., 0.)
         self.duration = 0.
         self.leg_started = None
+        self.correction_passes_completed = 0
         self.last_clock = (self.now(), self.wall_ns())
         self.enter('INITIALIZING', 'Waiting for startup reference')
         self.create_timer(.05, self.tick)
@@ -203,7 +204,11 @@ class Mission(Node):
             if distance > self.p('max_correction_distance'):
                 self.abort('Correction distance exceeds limit')
             elif distance <= self.p('camera_tolerance'):
-                self.enter('VERIFY_SETTLE', 'Already within tolerance')
+                self.correction_passes_completed += 1
+                if self.correction_passes_completed < 2:
+                    self.enter('SETTLE', 'Within tolerance; checking second correction')
+                else:
+                    self.enter('VERIFY_SETTLE', 'Both correction checks complete')
             else:
                 duration = distance / self.p('correction_speed')
                 if duration > self.p('max_correction_move_seconds'):
@@ -269,7 +274,9 @@ class Mission(Node):
         self.status.publish(String(data=json.dumps(dict(
             state=self.state, reason=self.reason, pending_goal=self.pending,
             reference=self.ref, source_id=self.source_id, request=self.request,
-            attempts=self.attempts, correction_xy_m=getattr(self, 'correction_xy', None),
+            attempts=self.attempts,
+            correction_passes_completed=self.correction_passes_completed,
+            correction_xy_m=getattr(self, 'correction_xy', None),
             verify_error_m=getattr(self, 'verify_error_m', None),
             travel_duration_s=getattr(self, 'outbound_duration', None)))))
 
@@ -279,9 +286,14 @@ class Mission(Node):
             self.outbound_velocity, self.outbound_duration = self.velocity, self.duration
             self.enter('WAIT', 'Waiting for /mission/task_done service')
         elif self.state == 'RETURN':
+            self.correction_passes_completed = 0
             self.enter('SETTLE', 'Return command finished')
         else:
-            self.enter('VERIFY_SETTLE', 'Correction command finished')
+            self.correction_passes_completed += 1
+            if self.correction_passes_completed < 2:
+                self.enter('SETTLE', 'First correction finished')
+            else:
+                self.enter('VERIFY_SETTLE', 'Second correction finished')
 
 
 def main():
