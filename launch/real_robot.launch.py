@@ -13,27 +13,26 @@ def generate_launch_description():
     package = 'omni_return_sim'
     tuning = {
         'travel_speed': ('0.15', float),
-        'camera_speed': ('0.08', float),
-        'camera_gain': ('0.5', float),
         'camera_tolerance': ('0.03', float),
-        'camera_max_age': ('0.5', float),
-        'reference_frames': ('5', int),
-        'reference_spread': ('0.03', float),
-        'confirm_frames': ('3', int),
+        'correction_speed': ('0.05', float),
+        'max_correction_distance': ('0.30', float),
+        'max_correction_move_seconds': ('8.0', float),
+        'recognition_timeout': ('30.0', float),
+        'max_recognition_attempts': ('3', int),
+        'observation_total_timeout': ('90.0', float),
         'wait_seconds': ('2.0', float),
         'auto_return': ('false', bool),
-        'settle_seconds': ('0.3', float),
-        'goal_wait_seconds': ('5.0', float),
+        'settle_seconds': ('0.5', float),
         'max_goal_distance': ('0.5', float),
         'max_leg_seconds': ('10.0', float),
-        'max_correction_seconds': ('20.0', float),
     }
     args = [DeclareLaunchArgument(k, default_value=v[0])
             for k, v in tuning.items()]
     args += [
         DeclareLaunchArgument('local_vision', default_value='true'),
         DeclareLaunchArgument('image_topic', default_value='/camera/image_raw'),
-        DeclareLaunchArgument('estimate_topic', default_value='/camera/estimate'),
+        DeclareLaunchArgument('estimate_topic', default_value='/florence2/estimate'),
+        DeclareLaunchArgument('capture_request_topic', default_value='/florence2/capture_request'),
         DeclareLaunchArgument('cmd_vel_topic', default_value='/cmd_vel'),
         DeclareLaunchArgument('pillar_spacing', default_value='0.66'),
         DeclareLaunchArgument('focal_length_px', default_value='700.0'),
@@ -49,16 +48,18 @@ def generate_launch_description():
             parameters=[{
                 'pillar_spacing': typed('pillar_spacing', float),
                 'focal_length_px': typed('focal_length_px', float),
+                'estimate_topic': typed('estimate_topic', str),
+                'capture_request_topic': typed('capture_request_topic', str),
             }],
             remappings=[
                 ('/camera/image_raw', LaunchConfiguration('image_topic')),
-                ('/camera/estimate', LaunchConfiguration('estimate_topic')),
             ],
         ),
         Node(
             package=package, executable='mission', output='screen',
             parameters=[{
                 'estimate_topic': typed('estimate_topic', str),
+                'capture_request_topic': typed('capture_request_topic', str),
                 **{k: typed(k, v[1]) for k, v in tuning.items()},
             }],
             remappings=[('/cmd_vel', LaunchConfiguration('cmd_vel_topic'))],

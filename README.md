@@ -1,66 +1,82 @@
-# タスク完了通知による帰還（追加仕様）
+# omni_return_sim: 停止時の1枚撮影による帰還補正
 
-デフォルトでは指定位置への開ループ移動終了後、WAIT 状態で速度ゼロを配信し続けます。外部タスクノードは `/mission/state` (std_msgs/msg/String の JSON) の state が WAIT になってからタスクを実行し、成功時に `/mission/task_done` (std_srvs/srv/Trigger) を呼び出してください。
+ROS 2 Humble のシミュレーションと実機向けの帰還実験です。mission は停止・静定後に撮影を要求し、対応する有効な柱観測が届くまで移動しません。移動中は画像で速度を更新せず、固定速度と時間で往路・復路・補正を行います。オドメトリ、TF、旋回、障害物回避は制御に使いません。
+
+## 起動
+
+```bash
+source /opt/ros/humble/setup.bash
+cd ~/ros2_ws
+colcon build --symlink-install --packages-select omni_return_sim
+source install/setup.bash
+ros2 launch omni_return_sim demo.launch.py local_vision:=true
+```
+
+実機では外部のカメラ・モータードライバが必要です。Florence-2 側は [README_xavior.md](https://github.com/Shuma-s58/florence2_work/blob/feat/xavior-readme/README_xavior.md) の要求駆動コマンドを使います。
+
+```bash
+ros2 launch omni_return_sim real_robot.launch.py \
+  local_vision:=false \
+  estimate_topic:=/florence2/estimate \
+  capture_request_topic:=/florence2/capture_request
+```
+
+## 状態遷移
+
+1. INITIALIZING: 停止して基準画像を1枚要求。成功すると固定基準を保存して READY。
+2. 目標受理後 WAIT_OUTBOUND_IMAGE: 新しい画像を要求し、成功後に OUTBOUND。往路は目標と基準からの差分で固定指令を計算。
+3. WAIT: 停止してタスク完了を待つ。成功通知後 WAIT_RETURN_IMAGE で新しい画像を要求し、RETURN は保存した往路指令を反転。
+4. SETTLE → WAIT_CORRECTION_IMAGE: 停止後の1枚と固定基準から補正量を計算。許容誤差外なら CORRECT_MOVE で固定指令を1回実行。
+5. VERIFY_SETTLE → WAIT_VERIFY_IMAGE: 最後の1枚で評価。許容誤差内なら DONE、外なら ABORT。自動再補正はしません。
+
+初期化中の目標は最新1件を保留します。タスク完了サービスは WAIT 中のみ受理します。サービス成功は帰還要求の受理で、帰還完了ではありません。ABORT 後は意図した初期位置に戻して再起動してください。
 
 ```bash
 ros2 service call /mission/task_done std_srvs/srv/Trigger '{}'
-```
-
-WAIT の場合のみ success=true, message="Return request accepted" を返し、帰還を開始します。WAIT 以外では success=false と現在の状態を返します。応答は帰還開始の受理であり、帰還完了は /mission/state の DONE で確認してください。旧 Topic は購読しません。WAIT 中の新規ゴールも拒否します。通知がなければ無期限に停止待機します。WAIT は実測到着を保証せず、予定移動時間の終了を意味します。通知にはタスクIDがないため、外部側で古い通知や重複呼び出しを防いでください。停止指示 `/mission/command` に `stop` を送ると ABORT になります。独立した非常停止は別途必要です。
-
-旧来の時間待ち自動帰還を使う場合は `auto_return:=true wait_seconds:=2.0` を launch に指定します（実機・シミュレーション共通）。以下の旧説明の WAIT 時間はこのモードに対応します。
-
----
-
-# omni_return_sim v0.3.0 (ROS 2 Humble)
-
-カメラのみをセンサーとして使用する全方位移動ロボットの帰還実験。既存 pillar_camera_sim の2柱の画像幾何（距離・横ずれ）を参考にした独立パッケージです。既存リポジトリの変更は不要です。
-
-## 起動
-Ubuntu 22.04 / ROS 2 Humble を想定。
-```bash
-sudo apt install -y python3-colcon-common-extensions python3-opencv python3-numpy python3-pytest ros-humble-rviz2 ros-humble-std-srvs
-source /opt/ros/humble/setup.bash
-cd ~/ros2_ws
-# src/ に omni_return_sim フォルダを配置してから
-colcon build --symlink-install --packages-select omni_return_sim
-source install/setup.bash
-ros2 launch omni_return_sim demo.launch.py
-```
-旧版から更新する場合は src/ で差分ZIPを unzip -o し、再ビルド・再起動する。
-
-## 動作
-1. 起動直後は INITIALIZING。停止した状態で連続5件の有効な画像推定値を集め、中央値からの最大偏差が2cm以内なら中央値を固定基準として保存する。無効画像や長い受信間隔ではサンプルを取り直す。基準が取れるまで動かない。
-2. READY 後、RViz2 の 2D Pose Estimate または 2D Goal Pose で移動先を指定する。Fixed Frame は home。矢印の向きは無視する。初期化中の指示も最新1件を保存する。
-3. OUTBOUND: 起動時基準からのカメラ推定変位を考慮し、移動先への一定速度と継続時間を計算する。実際の移動量は測らない。
-4. WAIT: 完了サービスの呼び出しまで停止（auto_return=true の場合は既定2秒）。RETURN: 同じ時間だけ逆方向の速度を指令。
-5. SETTLE: 0.15秒停止。CORRECT: 新しい画像推定値と固定基準の差を比例制御で補正。許容誤差8mm以内の新規推定値3件で DONE。
-6. 次の指示でも同じ起動時基準を使う。ABORT 後は意図した初期位置に戻して launch を再起動する。基準は再起動まで更新しない。
-
-`home` は操作者の相対目標入力用座標系（起動位置を原点とする）で、制御はTFや真値を参照しない。旧 odom フレーム名も入力互換のため受理するが、同じ相対座標として解釈する。/odom は配信・購読しない。青は真値（評価表示専用）、緑は開始位置、橙は速度指令の積算（評価表示専用）。橙と青が一致する必要はない。plant の負方向移動に20%のスリップを再現する。カメラ画像の生成にのみ真値を使う（RViz表示にも使用）。
-
-## 確認
-```bash
-ros2 topic echo /mission/state
-ros2 node info /return_mission
-ros2 topic echo /camera/estimate
-```
-reference は起動時に固定、reference_samples は採用サンプル数、camera_error_m は画像に基づく残留誤差、travel_duration_s は往路・復路それぞれの指令時間。camera_ready は受信からの鮮度。画像推定が無効な補正中は停止し、20秒で ABORT。移動開始前に画像が無効なら最大5秒待ち、READY に戻る。初期化は有効画像が得られるまで停止して待つ。非常停止（ソフトウェア）:
-```bash
 ros2 topic pub --once /mission/command std_msgs/msg/String '{data: stop}'
 ```
 
-## 設定例
-```bash
-ros2 launch omni_return_sim demo.launch.py reference_frames:=5 auto_return:=true wait_seconds:=0.5 camera_tolerance:=0.008 camera_gain:=2.8 camera_speed:=0.35 travel_speed:=0.5
-```
-カメラは既定20Hz、移動速度0.5m/s、最大目標距離2m。速度上限は plant に合わせ0.5m/s以下。実機では安全な低速度から調整する。
+`auto_return:=true` の場合も WAIT の待機後に帰還画像を取得してから復路を開始します。
 
-## Florence-2 / 実機
-```bash
-ros2 launch omni_return_sim demo.launch.py local_vision:=false estimate_topic:=/florence2/estimate
-```
-外部推定ノードは /camera/image_raw を購読し、JSON String {"valid":true,"range_m":3.0,"offset_m":0.0} を配信する。offset_m は画像右方向正。低速推論の場合 camera_max_age、camera_gain、camera_speed を調整する。鮮度は受信時刻基準で、外部推論の内部遅延は検出できない。実機では plant を起動せず mission と vision を個別起動し、実機画像と安全な速度制御インターフェースを接続する。焦点距離と柱間隔は vision のパラメータ（既定700px、0.66m）。
+## 撮影要求と応答
 
-## 制約・検証
-旋回なし・平坦床・固定カメラ、障害物回避なし。往復は開ループなので指定位置への到達精度は保証しない。帰還時に両柱が見える必要がある。8mmはシミュレーションの観測誤差目標で実機精度の保証ではない。速度指令の通信・タイマーの遅延も誤差要因。実機では独立した非常停止と障害物対策が必要。ROS 2 / RViz2 の実起動は未検証。
+要求: `/florence2/capture_request`、応答: `/florence2/estimate`。どちらも `std_msgs/msg/String` の JSON、Reliable / Volatile / Keep Last 10 です。launch 引数で Topic 名を変更できます。
+
+```json
+{"request_id":"UUID","purpose":"correction","requested_stamp_ns":1797219000000000000}
+```
+
+```json
+{"request_id":"UUID","source_id":"camera-session-UUID","valid":true,"range_m":3.0,"offset_px":-23.0,"offset_m":-0.0985714286,"capture_stamp_ns":1797219000100000000,"frame_id":42,"inference_time_s":2.5}
+```
+
+失敗応答は同じ ID、`valid:false`、`reason` を含みます。mission は現在の要求 ID と撮影時刻を照合し、古い応答を採用しません。各試行の再送では ID を変えず、タイムアウト後の再試行では新 ID を使います。同一プロセスの `source_id` が変わったら ABORT します。画像右方向が `offset_m` の正方向です。
+
+```bash
+ros2 topic echo /florence2/capture_request
+ros2 topic echo /florence2/estimate
+ros2 topic echo /mission/state
+ros2 topic echo /cmd_vel
+```
+
+## 主なパラメータ
+
+| 引数 | 既定値 |
+| --- | ---: |
+| `settle_seconds` | 0.5 s |
+| `recognition_timeout` | 30 s / 試行 |
+| `max_recognition_attempts` | 3 |
+| `observation_total_timeout` | 90 s / 観測段階 |
+| `travel_speed` | 0.15 m/s |
+| `max_goal_distance` | 0.5 m |
+| `max_leg_seconds` | 10 s |
+| `correction_speed` | 0.05 m/s |
+| `max_correction_distance` | 0.30 m |
+| `max_correction_move_seconds` | 8 s |
+| `camera_tolerance` | 0.03 m |
+
+各待機中は20 Hzでゼロ Twist を送り続けます。認識処理に数秒かかっても `camera_max_age` は使いません。同一ホストの時刻で撮影順を検証するため、別PCに分ける場合は時刻同期が必要です。実機カメラのバッファ遅延と推論時間は実測してください。
+
+## 制約
+
+往路・復路・補正は指令時間に基づく開ループ移動です。車輪スリップ、姿勢変化、カメラ誤認識で実際の位置はずれます。タスク位置からも2本の柱が見える必要があります。シミュレーションでは plant のスリップにより、1回の補正後に許容誤差外となり ABORT する場合があります。実機では車輪を浮かせた状態から `/cmd_vel` と状態を確認し、独立した非常停止と障害物対策を用意してください。

@@ -1,150 +1,310 @@
-"""Camera-only homing; travel is open-loop, never consumes odometry or TF."""
+"""Single-capture camera homing with fixed, open-loop motions."""
 import json
 import math
-import statistics
 import time
+import uuid
+
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from .math_core import correction, limit
+
+from .math_core import correction
+
+PURPOSE = dict(INITIALIZING='reference', WAIT_OUTBOUND_IMAGE='outbound',
+               WAIT_RETURN_IMAGE='return', WAIT_CORRECTION_IMAGE='correction',
+               WAIT_VERIFY_IMAGE='verify')
 
 
 class Mission(Node):
     def __init__(self):
         super().__init__('return_mission')
-        for k, v in dict(estimate_topic='/camera/estimate', wait_seconds=2., auto_return=False,
-                         camera_tolerance=.008, travel_speed=.5, camera_gain=2.8,
-                         camera_speed=.35, settle_seconds=.15, confirm_frames=3,
-                         camera_max_age=.5, goal_wait_seconds=5., max_goal_distance=2.,
-                         max_leg_seconds=40., max_correction_seconds=20.,
-                         reference_frames=5, reference_spread=.02).items():
-            self.declare_parameter(k, v)
-        for k in ('travel_speed','camera_speed','camera_gain','camera_tolerance','camera_max_age','max_goal_distance','max_leg_seconds','max_correction_seconds','goal_wait_seconds','reference_spread','confirm_frames','reference_frames'):
-            if not math.isfinite(self.p(k)) or self.p(k)<=0:
-                raise ValueError(k+' must be positive')
-        for k in ('wait_seconds','settle_seconds'):
-            if not math.isfinite(self.p(k)) or self.p(k)<0: raise ValueError(k+' must be nonnegative')
-        if self.p('travel_speed')>.5 or self.p('camera_speed')>.5: raise ValueError('speed exceeds plant limit')
-        self.pub=self.create_publisher(Twist,'/cmd_vel',10)
-        self.status=self.create_publisher(String,'/mission/state',10)
-        self.create_subscription(String,self.p('estimate_topic'),self.on_camera,10)
-        self.create_subscription(PoseStamped,'/goal_pose',self.goal,10)
-        self.create_subscription(PoseWithCovarianceStamped,'/initialpose',self.goal,10)
-        self.create_subscription(String,'/mission/command',self.command,10)
-        self.task_done_srv=self.create_service(Trigger,'/mission/task_done',self.task_done)
-        self.pending=None; self.ref=None; self.samples=[]; self.cam=None
-        self.ct=-math.inf; self.seq=0; self.used_seq=-1; self.good=0
-        self.velocity=(0.,0.); self.duration=0.; self.leg_started=None
-        self.enter('INITIALIZING','Waiting for startup camera reference')
-        self.create_timer(.05,self.tick)
+        defaults = dict(estimate_topic='/florence2/estimate',
+                        capture_request_topic='/florence2/capture_request',
+                        travel_speed=.15, camera_tolerance=.03, settle_seconds=.5,
+                        recognition_timeout=30., max_recognition_attempts=3,
+                        observation_total_timeout=90., correction_speed=.05,
+                        max_correction_distance=.30, max_correction_move_seconds=8.,
+                        max_goal_distance=.5, max_leg_seconds=10.,
+                        wait_seconds=2., auto_return=False)
+        for key, value in defaults.items():
+            self.declare_parameter(key, value)
+        for key in ('travel_speed', 'camera_tolerance', 'recognition_timeout',
+                    'max_recognition_attempts', 'observation_total_timeout',
+                    'correction_speed', 'max_correction_distance',
+                    'max_correction_move_seconds', 'max_goal_distance', 'max_leg_seconds'):
+            value = self.p(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError(key + ' must be positive and finite')
+        if not isinstance(self.p('max_recognition_attempts'), int):
+            raise ValueError('max_recognition_attempts must be an integer')
+        for key in ('settle_seconds', 'wait_seconds'):
+            if not math.isfinite(self.p(key)) or self.p(key) < 0:
+                raise ValueError(key + ' must be nonnegative and finite')
+        if self.p('travel_speed') > .5 or self.p('correction_speed') > .5:
+            raise ValueError('speed exceeds plant limit')
+        if not self.p('estimate_topic') or not self.p('capture_request_topic'):
+            raise ValueError('Topic names must not be empty')
+        self.pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.status = self.create_publisher(String, '/mission/state', 10)
+        self.requests = self.create_publisher(String, self.p('capture_request_topic'), 10)
+        self.create_subscription(String, self.p('estimate_topic'), self.on_camera, 10)
+        self.create_subscription(PoseStamped, '/goal_pose', self.goal, 10)
+        self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.goal, 10)
+        self.create_subscription(String, '/mission/command', self.command, 10)
+        self.task_done_srv = self.create_service(Trigger, '/mission/task_done', self.task_done)
+        self.pending = self.ref = self.source_id = self.observation = self.request = None
+        self.attempts = 0
+        self.velocity = (0., 0.)
+        self.duration = 0.
+        self.leg_started = None
+        self.last_clock = (self.now(), self.wall_ns())
+        self.enter('INITIALIZING', 'Waiting for startup reference')
+        self.create_timer(.05, self.tick)
 
-    def p(self,k): return self.get_parameter(k).value
-    def now(self): return time.monotonic()
-    def enter(self,state,reason=''):
-        self.state=state; self.reason=reason; self.started=self.now(); self.good=0
-        self.get_logger().info(state+': '+reason)
-    def fresh(self): return self.cam is not None and self.now()-self.ct<self.p('camera_max_age')
-    def on_camera(self,m):
-        previous=self.ct; self.ct=self.now(); self.seq+=1; self.cam=None
+    def p(self, key):
+        return self.get_parameter(key).value
+
+    def now(self):
+        return time.monotonic()
+
+    def wall_ns(self):
+        return time.time_ns()
+
+    def stop(self):
+        self.pub.publish(Twist())
+
+    def enter(self, state, reason=''):
+        self.state, self.reason, self.started = state, reason, self.now()
+        self.request = None
+        if state in PURPOSE:
+            self.observation = None
+            self.attempts = 0
+            self.observation_started = self.now()
+        self.get_logger().info(state + ': ' + reason)
+        if state in ('ABORT', 'DONE'):
+            self.stop()
+
+    def abort(self, reason):
+        self.pending = None
+        self.enter('ABORT', reason)
+
+    def new_request(self):
+        now = self.now()
+        if (self.attempts >= self.p('max_recognition_attempts') or
+                now - self.observation_started >= self.p('observation_total_timeout')):
+            self.abort('Observation attempts or total time exhausted')
+            return
+        self.attempts += 1
+        self.request = dict(request_id=str(uuid.uuid4()), purpose=PURPOSE[self.state],
+                            requested_stamp_ns=self.wall_ns())
+        self.request_started = now
+        self.last_request_send = -math.inf
+        self.send_request()
+
+    def send_request(self):
+        self.requests.publish(String(data=json.dumps(self.request)))
+        self.last_request_send = self.now()
+
+    def on_camera(self, message):
+        if self.state not in PURPOSE or self.request is None:
+            return
         try:
-            d=json.loads(m.data)
-            z,y=float(d['range_m']),float(d['offset_m'])
-            if d.get('valid',True) is True and math.isfinite(z) and math.isfinite(y) and z>0:
-                self.cam=(z,y)
-        except (ValueError,KeyError,TypeError,AttributeError): pass
-        if self.state!='INITIALIZING' or self.ref is not None: return
-        if self.cam is None or self.ct-previous>self.p('camera_max_age'): self.samples.clear()
-        if self.cam is None: return
-        self.samples.append(self.cam)
-        self.samples=self.samples[-self.p('reference_frames'):]
-        if len(self.samples)==self.p('reference_frames'):
-            med=tuple(statistics.median(s[i] for s in self.samples) for i in range(2))
-            if max(math.dist(s,med) for s in self.samples)<=self.p('reference_spread'):
-                self.ref=med
-                self.enter('WAIT_SENSOR' if self.pending is not None else 'READY','Startup reference locked')
-    def goal(self,m):
-        if self.state not in ('INITIALIZING','READY','DONE','WAIT_SENSOR','ABORT'):
-            self.get_logger().warning('Goal rejected: mission active'); return
-        if self.state=='ABORT':
-            self.get_logger().warning('Restart launch at intended home after ABORT'); return
-        if m.header.frame_id not in ('odom','home'):
-            self.get_logger().warning('Goal rejected: use home fixed frame'); return
-        p=m.pose.pose.position if hasattr(m.pose,'pose') else m.pose.position
-        if not all(math.isfinite(a) for a in (p.x,p.y)) or math.hypot(p.x,p.y)>self.p('max_goal_distance'):
-            self.get_logger().warning('Goal rejected: invalid or too distant'); return
-        self.pending=(p.x,p.y)
-        if self.ref is not None: self.enter('WAIT_SENSOR','Goal queued')
-        else: self.reason='Goal queued; waiting for startup reference'
-    def command(self,m):
-        if m.data.strip().lower()=='stop':
-            self.pending=None; self.enter('ABORT','Stopped by user'); self.pub.publish(Twist())
+            data = json.loads(message.data)
+            if not isinstance(data, dict) or data.get('request_id') != self.request['request_id']:
+                return
+            source = data['source_id']
+            if not isinstance(source, str) or not source:
+                return
+            if self.source_id is not None and source != self.source_id:
+                self.abort('Vision source changed; restart at home')
+                return
+            if self.source_id is None:
+                self.source_id = source
+            if data.get('valid') is not True:
+                self.request = None
+                return
+            stamp, frame_id = data['capture_stamp_ns'], data['frame_id']
+            if (isinstance(stamp, bool) or not isinstance(stamp, int) or
+                    stamp <= self.request['requested_stamp_ns'] or stamp > self.wall_ns() + 1000000000):
+                return
+            if isinstance(frame_id, bool) or not isinstance(frame_id, int) or frame_id < 0:
+                return
+            z, y = data['range_m'], data['offset_m']
+            if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                    for v in (z, y)) or z <= 0):
+                self.request = None
+                return
+            self.observation = (float(z), float(y))
+            self.request = None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return
+
+    def goal(self, message):
+        if self.state not in ('INITIALIZING', 'READY', 'DONE'):
+            self.get_logger().warning('Goal rejected: mission active or aborted')
+            return
+        if message.header.frame_id not in ('odom', 'home'):
+            self.get_logger().warning('Goal rejected: use home fixed frame')
+            return
+        point = message.pose.pose.position if hasattr(message.pose, 'pose') else message.pose.position
+        if not all(math.isfinite(v) for v in (point.x, point.y)) or math.hypot(point.x, point.y) > self.p('max_goal_distance'):
+            self.get_logger().warning('Goal rejected: invalid or too distant')
+            return
+        self.pending = (point.x, point.y)
+        if self.ref is not None:
+            self.enter('WAIT_OUTBOUND_IMAGE', 'Goal accepted; waiting for new image')
+
+    def command(self, message):
+        if message.data.strip().lower() == 'stop':
+            self.abort('Stopped by user')
+
     def task_done(self, request, response):
         if self.state != 'WAIT':
-            response.success=False
-            response.message=f'Return rejected: current state is {self.state}'
-            self.get_logger().warning(response.message)
+            response.success = False
+            response.message = 'Return rejected: current state is ' + self.state
             return response
-        self.enter('RETURN','Task completed: return requested via service')
-        self.leg_started=None
-        response.success=True
-        response.message='Return request accepted'
+        self.enter('WAIT_RETURN_IMAGE', 'Task completed; waiting for new image')
+        response.success = True
+        response.message = 'Return request accepted; waiting for image'
         return response
-    def tick(self):
-        v=(0.,0.); now=self.now(); elapsed=now-self.started
-        if self.state=='WAIT_SENSOR':
-            if self.fresh():
-                # Camera-derived displacement relative to the fixed startup reference.
-                delta=correction(self.ref,self.cam)
-                # goal is expressed relative to startup home, not simulator position.
-                displacement=tuple(a+b for a,b in zip(self.pending,delta))
-                self.pending=None
-                self.duration=math.hypot(*displacement)/self.p('travel_speed')
-                if self.duration>self.p('max_leg_seconds'): self.enter('ABORT','Travel duration exceeds limit')
-                else:
-                    # exact normalization for all nonzero distances
-                    self.velocity=tuple(a/max(self.duration,1e-9) for a in displacement)
-                    self.enter('OUTBOUND','Open-loop travel'); self.leg_started=None
-            elif elapsed>=self.p('goal_wait_seconds'):
-                self.pending=None; self.enter('READY','Goal expired: no fresh camera estimate')
-        elif self.state in ('OUTBOUND','RETURN'):
-            if self.leg_started is None: self.leg_started=now
-            if now-self.leg_started>=self.duration:
-                if self.state=='OUTBOUND':
-                    self.enter('WAIT','Waiting for /mission/task_done service' if not self.p('auto_return') else 'Automatic return delay')
-                else: self.enter('SETTLE')
-                self.leg_started=None
+
+    def start_motion(self, velocity, duration, state, reason):
+        if not math.isfinite(duration) or duration < 0:
+            self.abort('Invalid motion duration')
+            return
+        self.velocity, self.duration, self.leg_started = velocity, duration, None
+        self.enter(state, reason)
+
+    def accept_observation(self):
+        value, self.observation = self.observation, None
+        if self.state == 'INITIALIZING':
+            self.ref = value
+            self.enter('READY' if self.pending is None else 'WAIT_OUTBOUND_IMAGE',
+                       'Startup reference locked')
+        elif self.state == 'WAIT_OUTBOUND_IMAGE':
+            delta = correction(self.ref, value)
+            displacement = tuple(a + b for a, b in zip(self.pending, delta))
+            self.pending = None
+            duration = math.hypot(*displacement) / self.p('travel_speed')
+            if duration > self.p('max_leg_seconds'):
+                self.abort('Travel duration exceeds limit')
             else:
-                sign=1. if self.state=='OUTBOUND' else -1.
-                v=tuple(sign*a for a in self.velocity)
-        elif self.state=='WAIT' and self.p('auto_return') and elapsed>=self.p('wait_seconds'):
-            self.enter('RETURN','Reverse recorded velocity and duration'); self.leg_started=None
-        elif self.state=='SETTLE' and elapsed>=self.p('settle_seconds'):
-            self.enter('CORRECT'); self.used_seq=self.seq; self.settle_seq=self.seq
-        elif self.state=='CORRECT':
-            if elapsed>=self.p('max_correction_seconds'): self.enter('ABORT','Correction timeout')
-            elif self.fresh() and self.seq!=self.settle_seq:
-                e=correction(self.ref,self.cam)
-                if math.hypot(*e)<self.p('camera_tolerance'):
-                    if self.seq!=self.used_seq: self.good+=1
-                    if self.good>=self.p('confirm_frames'): self.enter('DONE','Camera homing complete')
+                velocity = tuple(v / duration for v in displacement) if duration else (0., 0.)
+                self.start_motion(velocity, duration, 'OUTBOUND', 'Open-loop travel')
+        elif self.state == 'WAIT_RETURN_IMAGE':
+            self.start_motion(tuple(-v for v in self.outbound_velocity), self.outbound_duration,
+                              'RETURN', 'Reverse recorded travel')
+        elif self.state == 'WAIT_CORRECTION_IMAGE':
+            error = correction(self.ref, value)
+            distance = math.hypot(*error)
+            self.correction_xy = error
+            if distance > self.p('max_correction_distance'):
+                self.abort('Correction distance exceeds limit')
+            elif distance <= self.p('camera_tolerance'):
+                self.enter('VERIFY_SETTLE', 'Already within tolerance')
+            else:
+                duration = distance / self.p('correction_speed')
+                if duration > self.p('max_correction_move_seconds'):
+                    self.abort('Correction duration exceeds limit')
                 else:
-                    self.good=0; v=limit(tuple(self.p('camera_gain')*a for a in e),self.p('camera_speed'))
-                self.used_seq=self.seq
-            else: self.good=0
-        m=Twist(); m.linear.x,m.linear.y=v; self.pub.publish(m)
-        e=correction(self.ref,self.cam) if self.ref is not None and self.fresh() else None
-        self.status.publish(String(data=json.dumps(dict(state=self.state,reason=self.reason,pending_goal=self.pending,
-            reference=self.ref,reference_samples=len(self.samples),camera_ready=self.fresh(),camera=self.cam if self.fresh() else None,
-            camera_error_m=math.hypot(*e) if e is not None else None,correction_xy_m=e,
-            confirmation_frames=self.good,state_elapsed_s=round(self.now()-self.started,3),travel_duration_s=self.duration))))
+                    self.start_motion(tuple(v / duration for v in error), duration,
+                                      'CORRECT_MOVE', 'Fixed correction')
+        elif self.state == 'WAIT_VERIFY_IMAGE':
+            self.verify_error_m = math.hypot(*correction(self.ref, value))
+            if self.verify_error_m <= self.p('camera_tolerance'):
+                self.enter('DONE', 'Final image within tolerance')
+            else:
+                self.abort('Final image outside tolerance')
+
+    def tick(self):
+        try:
+            self._tick()
+        except Exception as exc:
+            self.abort('Timer error: ' + str(exc))
+            self.get_logger().error(self.reason)
+
+    def _tick(self):
+        now, wall = self.now(), self.wall_ns()
+        previous_mono, previous_wall = self.last_clock
+        self.last_clock = (now, wall)
+        if abs((wall - previous_wall) / 1e9 - (now - previous_mono)) > 1.:
+            self.abort('System clock changed')
+        velocity = (0., 0.)
+        elapsed = now - self.started
+        if self.state in PURPOSE:
+            if self.observation is not None:
+                self.accept_observation()
+            elif now - self.observation_started >= self.p('observation_total_timeout'):
+                self.abort('Observation total timeout')
+            elif elapsed >= self.p('settle_seconds'):
+                if self.request is None:
+                    self.new_request()
+                elif now - self.request_started >= self.p('recognition_timeout'):
+                    self.request = None
+                    self.new_request()
+                elif now - self.last_request_send >= 1.:
+                    self.send_request()
+        elif self.state in ('OUTBOUND', 'RETURN', 'CORRECT_MOVE'):
+            if self.leg_started is None:
+                if self.duration == 0:
+                    self.finish_motion()
+                else:
+                    self.leg_started = now
+                    velocity = self.velocity
+            elif now - self.leg_started >= self.duration:
+                self.finish_motion()
+            else:
+                velocity = self.velocity
+        elif self.state == 'WAIT' and self.p('auto_return') and elapsed >= self.p('wait_seconds'):
+            self.enter('WAIT_RETURN_IMAGE', 'Automatic return; waiting for image')
+        elif self.state == 'SETTLE' and elapsed >= self.p('settle_seconds'):
+            self.enter('WAIT_CORRECTION_IMAGE', 'Waiting for correction image')
+        elif self.state == 'VERIFY_SETTLE' and elapsed >= self.p('settle_seconds'):
+            self.enter('WAIT_VERIFY_IMAGE', 'Waiting for verification image')
+        command = Twist()
+        command.linear.x, command.linear.y = velocity
+        self.pub.publish(command)
+        self.status.publish(String(data=json.dumps(dict(
+            state=self.state, reason=self.reason, pending_goal=self.pending,
+            reference=self.ref, source_id=self.source_id, request=self.request,
+            attempts=self.attempts, correction_xy_m=getattr(self, 'correction_xy', None),
+            verify_error_m=getattr(self, 'verify_error_m', None),
+            travel_duration_s=getattr(self, 'outbound_duration', None)))))
+
+    def finish_motion(self):
+        self.stop()
+        if self.state == 'OUTBOUND':
+            self.outbound_velocity, self.outbound_duration = self.velocity, self.duration
+            self.enter('WAIT', 'Waiting for /mission/task_done service')
+        elif self.state == 'RETURN':
+            self.enter('SETTLE', 'Return command finished')
+        else:
+            self.enter('VERIFY_SETTLE', 'Correction command finished')
 
 
 def main():
-    rclpy.init(); n=Mission()
-    try: rclpy.spin(n)
-    except KeyboardInterrupt: pass
+    rclpy.init()
+    node = None
+    try:
+        node = Mission()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
-        if rclpy.ok(): n.pub.publish(Twist())
-        n.destroy_node(); rclpy.try_shutdown()
+        if node is not None:
+            try:
+                if rclpy.ok():
+                    node.stop()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                try:
+                    node.destroy_node()
+                except KeyboardInterrupt:
+                    pass
+        try:
+            rclpy.try_shutdown()
+        except KeyboardInterrupt:
+            pass
