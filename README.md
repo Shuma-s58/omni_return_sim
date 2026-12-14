@@ -30,6 +30,8 @@ ros2 launch omni_return_sim real_robot.launch.py \
 5. VERIFY_SETTLE → WAIT_VERIFY_IMAGE: 2回の補正判定後、最後の1枚で評価。許容誤差内なら DONE、外なら ABORT。3回目の自動補正はしません。
 
 初期化中の目標は最新1件を保留します。タスク完了サービスは WAIT 中のみ受理します。サービス成功は帰還要求の受理で、帰還完了ではありません。ABORT 後は意図した初期位置に戻して再起動してください。
+2回目の補正移動が終わっても、最終確認画像の判定が終わるまではミッション継続中です。この間に送った次の 2D Goal は最新1件を保留し、最終確認が成功した場合に新しい往路画像を要求します。最終確認が失敗して ABORT になった場合は保留した Goal を破棄します。DONE 後に送った Goal はそのまま受理します。`/mission/state` の `state` と `reason` で判定結果を確認してください。
+Goal の往路予定時間が `max_leg_seconds` を超えた場合は移動せず READY に戻ります。短い 2D Goal を再送できます。予定時間は `|goal + correction(reference, new_observation)| / travel_speed` で計算されるため、Goal 自体が `max_goal_distance` 内でも超過する場合があります。長い移動を試す場合は `max_leg_seconds` と `max_goal_distance` の両方を確認してください。
 
 ```bash
 ros2 service call /mission/task_done std_srvs/srv/Trigger '{}'

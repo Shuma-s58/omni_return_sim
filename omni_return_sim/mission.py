@@ -143,8 +143,9 @@ class Mission(Node):
             return
 
     def goal(self, message):
-        if self.state not in ('INITIALIZING', 'READY', 'DONE'):
-            self.get_logger().warning('Goal rejected: mission active or aborted')
+        if self.state not in ('INITIALIZING', 'READY', 'DONE',
+                              'VERIFY_SETTLE', 'WAIT_VERIFY_IMAGE'):
+            self.get_logger().warning('Goal rejected in {}: {}'.format(self.state, self.reason))
             return
         if message.header.frame_id not in ('odom', 'home'):
             self.get_logger().warning('Goal rejected: use home fixed frame')
@@ -154,7 +155,9 @@ class Mission(Node):
             self.get_logger().warning('Goal rejected: invalid or too distant')
             return
         self.pending = (point.x, point.y)
-        if self.ref is not None:
+        if self.state in ('VERIFY_SETTLE', 'WAIT_VERIFY_IMAGE'):
+            self.get_logger().info('Next goal queued until final verification succeeds')
+        elif self.ref is not None:
             self.enter('WAIT_OUTBOUND_IMAGE', 'Goal accepted; waiting for new image')
 
     def command(self, message):
@@ -190,7 +193,9 @@ class Mission(Node):
             self.pending = None
             duration = math.hypot(*displacement) / self.p('travel_speed')
             if duration > self.p('max_leg_seconds'):
-                self.abort('Travel duration exceeds limit')
+                self.enter('READY',
+                           'Goal rejected: travel duration {:.2f}s exceeds max_leg_seconds {:.2f}s'.format(
+                               duration, self.p('max_leg_seconds')))
             else:
                 velocity = tuple(v / duration for v in displacement) if duration else (0., 0.)
                 self.start_motion(velocity, duration, 'OUTBOUND', 'Open-loop travel')
@@ -220,6 +225,9 @@ class Mission(Node):
             self.verify_error_m = math.hypot(*correction(self.ref, value))
             if self.verify_error_m <= self.p('camera_tolerance'):
                 self.enter('DONE', 'Final image within tolerance')
+                if self.pending is not None:
+                    self.enter('WAIT_OUTBOUND_IMAGE',
+                               'Queued goal accepted; waiting for new image')
             else:
                 self.abort('Final image outside tolerance')
 

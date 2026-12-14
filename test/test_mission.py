@@ -183,6 +183,9 @@ def test_waits_for_each_image_and_fixed_correction(harness):
     tick()
     assert mission.state == 'DONE'
     stopped(mission)
+    goal(mission, .1, 0.)
+    assert mission.state == 'WAIT_OUTBOUND_IMAGE'
+    stopped(mission)
 
 
 def test_rejects_stale_invalid_and_changed_source(harness):
@@ -238,6 +241,24 @@ def test_goal_limit_and_task_service(harness):
     assert not mission.task_done(None, NS()).success
 
 
+def test_overlong_goal_is_rejected_without_latching_abort(harness):
+    mission, tick, request, reply, clock, String = ready(harness)
+    mission.params['max_leg_seconds'] = 1.0
+    goal(mission, .2, 0.)
+    wait_request(mission, tick)
+    reply(z=3., y=0.)
+    tick()
+    assert mission.state == 'READY'
+    assert 'travel duration' in mission.reason
+    assert mission.pending is None
+    stopped(mission)
+    goal(mission, .1, 0.)
+    wait_request(mission, tick)
+    reply(z=3., y=0.)
+    tick()
+    assert mission.state == 'OUTBOUND'
+
+
 def test_correction_limits_and_final_failure(harness):
     mission, tick, request, reply, clock, String = ready(harness)
     mission.enter('WAIT_CORRECTION_IMAGE')
@@ -273,6 +294,38 @@ def test_final_image_failure_does_not_recorrect(harness):
     reply(z=2.9)
     tick()
     assert mission.state == 'ABORT'
+    stopped(mission)
+
+
+def test_goal_queued_during_final_check_starts_after_success(harness):
+    mission, tick, request, reply, clock, String = ready(harness)
+    mission.enter('VERIFY_SETTLE')
+    goal(mission, .2, 0.)
+    assert mission.pending == (.2, 0.)
+    assert mission.state == 'VERIFY_SETTLE'
+    wait_request(mission, tick)
+    assert mission.state == 'WAIT_VERIFY_IMAGE'
+    stopped(mission)
+    reply(z=3., y=0.)
+    tick()
+    assert mission.state == 'WAIT_OUTBOUND_IMAGE'
+    stopped(mission)
+    wait_request(mission, tick)
+    assert request()['purpose'] == 'outbound'
+    reply(z=3., y=0.)
+    tick()
+    assert mission.state == 'OUTBOUND'
+
+
+def test_queued_goal_is_discarded_if_final_check_fails(harness):
+    mission, tick, request, reply, clock, String = ready(harness)
+    mission.enter('WAIT_VERIFY_IMAGE')
+    goal(mission, .2, 0.)
+    wait_request(mission, tick)
+    reply(z=2.9)
+    tick()
+    assert mission.state == 'ABORT'
+    assert mission.pending is None
     stopped(mission)
 
 
